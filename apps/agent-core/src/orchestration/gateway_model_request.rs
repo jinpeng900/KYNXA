@@ -172,6 +172,16 @@ pub(crate) async fn prepare_managed_connection(
     let metadata =
         crate::models::gateway_local_models::enabled_model(&runtime.config.data_home, &local_id)
             .await?;
+    // 清单端口是一次性抽取后持久化的，可能随系统保留段变动而失效；引擎未在运行时先做一次绑定体检，
+    // 否则 llama-server 会在监听阶段直接退出，界面只会显示无法读取项目。
+    let observed_before =
+        crate::models::gateway_local_engine::status(&runtime.config.data_home, &local_id);
+    if observed_before["state"] != "ready" {
+        let port =
+            crate::models::gateway_local_models::ensure_port(&runtime.config.data_home, &local_id)
+                .await?;
+        connection["baseUrl"] = json!(format!("http://127.0.0.1:{port}/v1"));
+    }
     crate::models::gateway_local_engine::ensure_with_priority(
         &runtime.config.data_home,
         connection,

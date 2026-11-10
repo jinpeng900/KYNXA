@@ -746,6 +746,52 @@ pub async fn enabled_model(home: &Path, id: &str) -> Result<Value, ModelError> {
         "capabilities":model.spec.capabilities,"toolTemplate":tool_template(&model.spec)}))
 }
 
+fn port_bindable(port: u16) -> bool {
+    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+fn allocate_port() -> Option<u16> {
+    for _ in 0..32 {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        drop(listener);
+        if port_bindable(port) {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// 清单里的端口是一次性抽取后持久化的，可能随系统保留段变化或旧进程遗留而失效；
+/// 引擎启动前实测是否可以绑定，不可绑时换一个可用端口并同步清单与 provider 配置。
+pub async fn ensure_port(home: &Path, id: &str) -> Result<u16, ModelError> {
+    let library = library(home).await?;
+    let current = {
+        let state = library.state.lock().await;
+        state.manifest.models.get(id).map(|model| model.port).unwrap_or(0)
+    };
+    if current > 0 && port_bindable(current) {
+        return Ok(current);
+    }
+    let port = allocate_port().ok_or_else(|| {
+        error("LOCAL_MODEL_PORT_UNAVAILABLE", "无法分配本地模型端口。", 503)
+    })?;
+    let mut updated = None;
+    update(home, &library, |manifest| {
+        if let Some(model) = manifest.models.get_mut(id) {
+            model.port = port;
+            updated = Some(model.clone());
+        }
+    })
+    .await?;
+    let record =
+        updated.ok_or_else(|| error("LOCAL_MODEL_NOT_FOUND", "请先安装或导入模型。", 404))?;
+    if record.enabled {
+        register_provider(home, &record, true).await?;
+    }
+    Ok(port)
+}
+
 /// 存储迁移或网关退出前暂停并等候所有自有下载实际退场，再撤出此根目录缓存。
 pub async fn shutdown(data_home: &Path) -> Result<(), ModelError> {
     let Some(libraries) = LIBRARIES.get() else {
